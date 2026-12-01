@@ -1,0 +1,12 @@
+# Backend runtime. For a CPU-only torch install use:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+flask>=3.0
+flask-cors>=4.0
+pillow>=10.0
+torch>=2.2
+torchvision>=0.17
+opencv-python-headless>=4.8
+numpy>=1.26
+
+# Tests
+pytest>=8.0

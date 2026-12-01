@@ -1,11 +1,41 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import "./app.css";
 
 const API_BASE = "/api";
-const COLOR_DAMAGED = "#ff4c1f";
-const COLOR_UNDAMAGED = "#4caf76";
-const COLOR_GRADCAM = "#f5c518";
-const PANEL_BG = "#11131a";
-const PANEL_BORDER = "#2a2f3e";
+const ACCEPT = ".jpg,.jpeg,.png,.bmp,.webp,.tif,.tiff,image/*";
+const OFFLINE_MESSAGE = "The backend is not reachable. Start it with `python app.py` (it listens on port 5000).";
+
+const isDamagedLabel = (prediction = "") => prediction.toLowerCase().startsWith("damaged");
+const pct = (value) => `${Number(value ?? 0).toFixed(2)}%`;
+
+function formatBytes(bytes) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** POST a form to the API and return its JSON, throwing the server's own error message. */
+async function postForm(path, formData) {
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { method: "POST", body: formData });
+  } catch {
+    throw new Error(OFFLINE_MESSAGE);
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || `The request failed (HTTP ${response.status}).`);
+  }
+  return data;
+}
+
+function toCsv(rows) {
+  const header = ["filename", "prediction", "confidence_pct", "damaged_pct", "undamaged_pct"];
+  const escape = (value) => `"${String(value).replace(/"/g, '""')}"`;
+  const lines = rows.map((r) =>
+    [r.filename, r.prediction, r.confidence, r.damaged_prob, r.undamaged_prob].map(escape).join(",")
+  );
+  return [header.join(","), ...lines].join("\r\n");
+}
 
 export default function App() {
   const fileInputRef = useRef(null);
@@ -14,63 +44,88 @@ export default function App() {
   const [previewUrl, setPreviewUrl] = useState("");
   const [batchFiles, setBatchFiles] = useState([]);
   const [batchResults, setBatchResults] = useState([]);
+  const [batchSkipped, setBatchSkipped] = useState([]);
   const [batchSummary, setBatchSummary] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
-  const [health, setHealth] = useState("");
+  const [backend, setBackend] = useState({ state: "checking", device: "" });
+  const [modelInfo, setModelInfo] = useState(null);
   const [result, setResult] = useState(null);
-  const [displayConfidence, setDisplayConfidence] = useState(0);
   const [showGradcam, setShowGradcam] = useState(false);
   const [gradcamData, setGradcamData] = useState(null);
   const [gradcamLoading, setGradcamLoading] = useState(false);
-  const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0 });
+  const [explainRow, setExplainRow] = useState(null); // { index, loading, data, error }
+
+  // Object URLs are revoked when they are replaced and when the app unmounts.
+  const urlsRef = useRef({ preview: "", batch: [] });
+  useEffect(() => {
+    urlsRef.current.preview = previewUrl;
+  }, [previewUrl]);
+  useEffect(() => {
+    urlsRef.current.batch = batchFiles.map((item) => item.preview);
+  }, [batchFiles]);
+  useEffect(
+    () => () => {
+      if (urlsRef.current.preview) URL.revokeObjectURL(urlsRef.current.preview);
+      urlsRef.current.batch.forEach((url) => URL.revokeObjectURL(url));
+    },
+    []
+  );
 
   const clearBatchUrls = useCallback(() => {
     batchFiles.forEach((item) => URL.revokeObjectURL(item.preview));
   }, [batchFiles]);
 
-  useEffect(() => {
-    return () => {
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
-      clearBatchUrls();
-    };
-  }, [previewUrl, clearBatchUrls]);
-
-  const checkHealth = async () => {
+  const checkHealth = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/health`);
-      if (!response.ok) {
-        throw new Error("Health check failed");
-      }
+      if (!response.ok) throw new Error("Health check failed");
       const data = await response.json();
-      setHealth(data.device ? `Backend: ${data.status} (${data.device})` : "Backend: ok");
+      setBackend({ state: "online", device: data.device || "" });
       return true;
-    } catch (err) {
-      setHealth("");
-      setError("Flask backend is not reachable. Start server at http://127.0.0.1:5000.");
+    } catch {
+      setBackend({ state: "offline", device: "" });
+      setError(OFFLINE_MESSAGE);
       return false;
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const [healthRes, infoRes] = await Promise.all([
+          fetch(`${API_BASE}/health`),
+          fetch(`${API_BASE}/model-info`),
+        ]);
+        if (!healthRes.ok || !infoRes.ok) throw new Error("offline");
+        const [healthData, infoData] = await Promise.all([healthRes.json(), infoRes.json()]);
+        if (cancelled) return;
+        setBackend({ state: "online", device: healthData.device || "" });
+        setModelInfo(infoData);
+      } catch {
+        if (!cancelled) setBackend({ state: "offline", device: "" });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const processSingleFile = useCallback(
     (file) => {
       if (!file) return;
       if (!file.type.startsWith("image/")) {
-        setError("Invalid file type. Please upload an image file.");
+        setError(`"${file.name}" is not an image. Upload a JPG, PNG, BMP, WEBP or TIFF file.`);
         return;
       }
-
       setError("");
       setResult(null);
       setGradcamData(null);
       setShowGradcam(false);
       setSelectedFile(file);
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
       setPreviewUrl(URL.createObjectURL(file));
     },
     [previewUrl]
@@ -81,10 +136,14 @@ export default function App() {
       if (!files?.length) return;
       const imageFiles = files.filter((file) => file.type.startsWith("image/"));
       if (!imageFiles.length) {
-        setError("No image files found. Please upload image/* files only.");
+        setError("None of those files are images. Upload JPG, PNG, BMP, WEBP or TIFF files.");
         return;
       }
-
+      const limit = modelInfo?.max_batch;
+      if (limit && imageFiles.length > limit) {
+        setError(`That is ${imageFiles.length} images; one batch takes at most ${limit}.`);
+        return;
+      }
       clearBatchUrls();
       const mapped = imageFiles.map((file, index) => ({
         id: `${Date.now()}-${index}-${file.name}`,
@@ -92,28 +151,34 @@ export default function App() {
         name: file.name,
         preview: URL.createObjectURL(file),
       }));
-
-      setError("");
+      const ignored = files.length - imageFiles.length;
+      setError(ignored ? `${ignored} file${ignored === 1 ? " was" : "s were"} not an image and left out.` : "");
       setBatchResults([]);
+      setBatchSkipped([]);
       setBatchSummary(null);
+      setExplainRow(null);
       setBatchFiles(mapped);
     },
-    [clearBatchUrls]
+    [clearBatchUrls, modelInfo]
   );
 
   const onBrowseClick = () => {
-    if (fileInputRef.current) {
-      fileInputRef.current.click();
+    if (isLoading) return;
+    fileInputRef.current?.click();
+  };
+
+  const onWellKeyDown = (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onBrowseClick();
     }
   };
 
   const onFileChange = (event) => {
     const files = Array.from(event.target.files || []);
-    if (mode === "single") {
-      processSingleFile(files[0]);
-    } else {
-      processBatchFiles(files);
-    }
+    if (mode === "single") processSingleFile(files[0]);
+    else processBatchFiles(files);
+    event.target.value = "";
   };
 
   const onDragOver = (event) => {
@@ -129,43 +194,33 @@ export default function App() {
   const onDrop = (event) => {
     event.preventDefault();
     setIsDragging(false);
+    if (isLoading) return;
     const files = Array.from(event.dataTransfer.files || []);
-    if (mode === "single") {
-      processSingleFile(files[0]);
-    } else {
-      processBatchFiles(files);
-    }
+    if (mode === "single") processSingleFile(files[0]);
+    else processBatchFiles(files);
   };
 
   const runSingleAnalysis = async () => {
     if (!selectedFile) {
-      setError("Please upload an image first.");
+      setError("Upload an image first.");
       return;
     }
-
     setError("");
     setIsLoading(true);
     setResult(null);
     setGradcamData(null);
     setShowGradcam(false);
 
-    const isHealthy = await checkHealth();
-    if (!isHealthy) {
+    if (!(await checkHealth())) {
       setIsLoading(false);
       return;
     }
-
     try {
       const formData = new FormData();
       formData.append("file", selectedFile);
-      const response = await fetch(`${API_BASE}/predict`, { method: "POST", body: formData });
-      if (!response.ok) {
-        throw new Error("Prediction request failed");
-      }
-      const data = await response.json();
-      setResult(data);
+      setResult(await postForm("/predict", formData));
     } catch (err) {
-      setError("Analysis failed. Ensure Flask API is running and try again.");
+      setError(err.message);
     } finally {
       setIsLoading(false);
     }
@@ -173,49 +228,30 @@ export default function App() {
 
   const runBatchAnalysis = async () => {
     if (!batchFiles.length) {
-      setError("Please upload one or more images for batch analysis.");
+      setError("Upload one or more images for batch analysis.");
       return;
     }
-
     setError("");
     setIsLoading(true);
     setBatchResults([]);
+    setBatchSkipped([]);
     setBatchSummary(null);
-    setBatchProgress({ current: 0, total: batchFiles.length });
+    setExplainRow(null);
 
-    const isHealthy = await checkHealth();
-    if (!isHealthy) {
+    if (!(await checkHealth())) {
       setIsLoading(false);
       return;
     }
-
-    let timerId = 0;
     try {
-      const total = batchFiles.length;
-      timerId = window.setInterval(() => {
-        setBatchProgress((prev) => ({
-          total,
-          current: Math.min(total - 1, prev.current + 1),
-        }));
-      }, 350);
-
       const formData = new FormData();
       batchFiles.forEach((item) => formData.append("files", item.file));
-      const response = await fetch(`${API_BASE}/predict_batch`, {
-        method: "POST",
-        body: formData,
-      });
-      if (!response.ok) {
-        throw new Error("Batch prediction request failed");
-      }
-      const data = await response.json();
+      const data = await postForm("/predict_batch", formData);
       setBatchResults(data.results || []);
+      setBatchSkipped(data.skipped || []);
       setBatchSummary(data.summary || null);
-      setBatchProgress({ current: total, total });
     } catch (err) {
-      setError("Batch analysis failed. Ensure Flask API is running and try again.");
+      setError(err.message);
     } finally {
-      if (timerId) window.clearInterval(timerId);
       setIsLoading(false);
     }
   };
@@ -227,14 +263,9 @@ export default function App() {
     try {
       const formData = new FormData();
       formData.append("file", selectedFile);
-      const response = await fetch(`${API_BASE}/gradcam`, { method: "POST", body: formData });
-      if (!response.ok) {
-        throw new Error("Grad-CAM request failed");
-      }
-      const data = await response.json();
-      setGradcamData(data);
+      setGradcamData(await postForm("/gradcam", formData));
     } catch (err) {
-      setError("Grad-CAM failed. Verify backend and try again.");
+      setError(`Grad-CAM failed: ${err.message}`);
       setShowGradcam(false);
     } finally {
       setGradcamLoading(false);
@@ -247,9 +278,42 @@ export default function App() {
       return;
     }
     setShowGradcam(true);
-    if (!gradcamData) {
-      await loadGradcam();
+    if (!gradcamData) await loadGradcam();
+  };
+
+  // Batch rows: explain one result with Grad-CAM, using the file the user uploaded.
+  const fileForResult = (index) => {
+    const name = batchResults[index]?.filename;
+    const sameNameBefore = batchResults.slice(0, index).filter((r) => r.filename === name).length;
+    return batchFiles.filter((item) => item.name === name)[sameNameBefore]?.file;
+  };
+
+  const toggleExplainRow = async (index) => {
+    if (explainRow?.index === index) {
+      setExplainRow(null);
+      return;
     }
+    const file = fileForResult(index);
+    if (!file) return;
+    setExplainRow({ index, loading: true, data: null, error: "" });
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const data = await postForm("/gradcam", formData);
+      setExplainRow((prev) => (prev?.index === index ? { index, loading: false, data, error: "" } : prev));
+    } catch (err) {
+      setExplainRow((prev) => (prev?.index === index ? { index, loading: false, data: null, error: err.message } : prev));
+    }
+  };
+
+  const downloadCsv = () => {
+    const blob = new Blob([toCsv(batchResults)], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `quakesight-batch-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   const resetAll = () => {
@@ -259,8 +323,9 @@ export default function App() {
     setPreviewUrl("");
     setBatchFiles([]);
     setBatchResults([]);
+    setBatchSkipped([]);
     setBatchSummary(null);
-    setBatchProgress({ current: 0, total: 0 });
+    setExplainRow(null);
     setResult(null);
     setGradcamData(null);
     setShowGradcam(false);
@@ -271,492 +336,459 @@ export default function App() {
   };
 
   const switchMode = (nextMode) => {
-    if (nextMode === mode) return;
+    if (nextMode === mode || isLoading) return;
     resetAll();
     setMode(nextMode);
   };
 
-  useEffect(() => {
-    if (!result) {
-      setDisplayConfidence(0);
-      return;
-    }
-    const target = Number(result.confidence ?? 0);
-    let rafId = 0;
-    let start = 0;
-    const duration = 800;
-    const tick = (time) => {
-      if (!start) start = time;
-      const progress = Math.min((time - start) / duration, 1);
-      setDisplayConfidence(target * progress);
-      if (progress < 1) rafId = window.requestAnimationFrame(tick);
-    };
-    rafId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [result]);
-
-  const prediction = result?.prediction || "";
-  const isDamaged = prediction.toLowerCase().startsWith("damaged");
-  const headlineColor = isDamaged ? COLOR_DAMAGED : COLOR_UNDAMAGED;
-  const loadingText =
-    mode === "batch" && batchProgress.total
-      ? `ANALYSING ${batchProgress.current} OF ${batchProgress.total}...`
-      : "RUNNING MODEL INFERENCE...";
+  const hasInput = mode === "single" ? Boolean(selectedFile) : batchFiles.length > 0;
+  const statusText =
+    backend.state === "online"
+      ? `Model online on ${backend.device || "server"}`
+      : backend.state === "offline"
+        ? "Backend offline"
+        : "Checking backend…";
 
   return (
-    <div style={styles.page}>
-      <style>{spinnerCss}</style>
-      <div style={styles.gridOverlay} />
-      <div style={styles.container}>
-        <header style={styles.header}>
-          <p style={styles.kicker}>EARTHQUAKE VISION SYSTEM</p>
-          <h1 style={styles.title}>Building Damage Detection</h1>
-          <p style={styles.subtitle}>ResNet-18 CNN Binary Classifier</p>
-          <div style={styles.modeToggle}>
+    <div className="page">
+      <header className="topbar">
+        <div className="wrap topbar__row">
+          <div className="brand">
+            <h1>Building Damage Detection</h1>
+            <span className="brand__sub">QuakeSight, a ResNet-18 CNN binary classifier</span>
+          </div>
+          <p className="status" data-state={backend.state} role="status">
+            {statusText}
+          </p>
+        </div>
+      </header>
+
+      <main className="wrap">
+        <div className="toolbar">
+          <div className="seg" role="group" aria-label="Analysis mode">
             <button
               type="button"
-              style={{ ...styles.modeButton, ...(mode === "single" ? styles.modeActive : {}) }}
+              className="seg__btn"
+              aria-pressed={mode === "single"}
               onClick={() => switchMode("single")}
+              disabled={isLoading && mode !== "single"}
             >
-              SINGLE IMAGE
+              Single image
             </button>
             <button
               type="button"
-              style={{ ...styles.modeButton, ...(mode === "batch" ? styles.modeActive : {}) }}
+              className="seg__btn"
+              aria-pressed={mode === "batch"}
               onClick={() => switchMode("batch")}
+              disabled={isLoading && mode !== "batch"}
             >
-              BATCH ANALYSIS
+              Batch analysis
             </button>
           </div>
-        </header>
+          {modelInfo && (
+            <p className="label">
+              {mode === "single"
+                ? "One photo, with a Grad-CAM explanation"
+                : `Up to ${modelInfo.max_batch} photos, ${modelInfo.max_upload_mb} MB in all`}
+            </p>
+          )}
+        </div>
 
-        <div style={styles.layout}>
-          <section style={styles.panel}>
-            <p style={styles.sectionLabel}>{mode === "single" ? "Image Upload" : "Batch Upload"}</p>
+        <div className="workspace">
+          {/* ---------- input ---------- */}
+          <section className="col" aria-labelledby="upload-heading">
+            <h2 id="upload-heading">{mode === "single" ? "Image upload" : "Batch upload"}</h2>
             <div
-              style={{ ...styles.uploadZone, ...(isDragging ? styles.uploadZoneDragging : {}) }}
+              className="well"
+              role="button"
+              tabIndex={0}
+              aria-label={mode === "single" ? "Choose an image to analyse" : "Choose images to analyse"}
+              aria-disabled={isLoading || undefined}
+              data-dragging={isDragging}
               onDragOver={onDragOver}
               onDragLeave={onDragLeave}
               onDrop={onDrop}
               onClick={onBrowseClick}
+              onKeyDown={onWellKeyDown}
             >
-              <div style={{ ...styles.corner, ...styles.cornerTopLeft }} />
-              <div style={{ ...styles.corner, ...styles.cornerTopRight }} />
-              <div style={{ ...styles.corner, ...styles.cornerBottomLeft }} />
-              <div style={{ ...styles.corner, ...styles.cornerBottomRight }} />
-
               {mode === "single" ? (
                 previewUrl ? (
-                  <img src={previewUrl} alt="Uploaded preview" style={styles.previewImage} />
+                  <img src={previewUrl} alt="The uploaded building photo" className="well__preview" />
                 ) : (
-                  <UploadHint text="DROP IMAGE HERE" subText="or click to browse files" />
+                  <UploadHint text="Drop an image here" />
                 )
               ) : batchFiles.length ? (
-                <div style={styles.batchThumbGrid}>
+                <ul className="thumbs">
                   {batchFiles.map((item) => (
-                    <div key={item.id} style={styles.batchThumbCard}>
-                      <img src={item.preview} alt={item.name} style={styles.batchThumbImage} />
-                      <p style={styles.batchThumbName}>{item.name}</p>
-                    </div>
+                    <li key={item.id}>
+                      <img src={item.preview} alt="" width="104" height="78" />
+                      <span title={item.name}>{item.name}</span>
+                    </li>
                   ))}
-                </div>
+                </ul>
               ) : (
-                <UploadHint text="DROP MULTIPLE IMAGES" subText="or click to browse files" />
+                <UploadHint text="Drop several images here" />
               )}
             </div>
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              name="images"
+              accept={ACCEPT}
               multiple={mode === "batch"}
-              style={styles.hiddenInput}
+              hidden
               onChange={onFileChange}
             />
 
-            <div style={styles.buttonRow}>
+            <div className="actions">
               <button
                 type="button"
-                style={{
-                  ...styles.button,
-                  ...((mode === "single" ? selectedFile : batchFiles.length) && !isLoading
-                    ? styles.buttonPrimary
-                    : styles.buttonDisabled),
-                }}
+                className="btn btn--primary"
                 onClick={mode === "single" ? runSingleAnalysis : runBatchAnalysis}
-                disabled={mode === "single" ? !selectedFile || isLoading : !batchFiles.length || isLoading}
+                disabled={!hasInput || isLoading}
+                aria-busy={isLoading || undefined}
               >
-                {isLoading ? "PROCESSING..." : mode === "single" ? "RUN ANALYSIS" : "ANALYSE ALL"}
+                {isLoading
+                  ? "Processing…"
+                  : mode === "single"
+                    ? "Run analysis"
+                    : `Analyse all ${batchFiles.length || ""}`.trim()}
               </button>
-              <button type="button" style={styles.buttonSecondary} onClick={resetAll}>
-                RESET
+              <button type="button" className="btn btn--secondary" onClick={resetAll} disabled={isLoading}>
+                Reset
               </button>
             </div>
 
-            {mode === "single" && selectedFile && <p style={styles.fileName}>FILE: {selectedFile.name}</p>}
-            {mode === "batch" && batchFiles.length > 0 && (
-              <p style={styles.fileName}>FILES LOADED: {batchFiles.length}</p>
+            {mode === "single" && selectedFile && (
+              <p className="meta">
+                {selectedFile.name}, {formatBytes(selectedFile.size)}
+              </p>
             )}
-            {health && <p style={styles.health}>{health.toUpperCase()}</p>}
-            {error && <p style={styles.error}>{error}</p>}
+            {mode === "batch" && batchFiles.length > 0 && (
+              <p className="meta">
+                {batchFiles.length} image{batchFiles.length === 1 ? "" : "s"} loaded
+              </p>
+            )}
+            {error && (
+              <p className="alert" role="alert">
+                {error}
+              </p>
+            )}
+
+            {modelInfo && (
+              <dl className="facts" aria-label="Model">
+                <dt>Model</dt>
+                <dd>{modelInfo.architecture}</dd>
+                <dt>Input</dt>
+                <dd>
+                  {modelInfo.input_size?.[0]} × {modelInfo.input_size?.[1]} px
+                </dd>
+                <dt>Explanation</dt>
+                <dd>{modelInfo.explainability}</dd>
+                {modelInfo.validation_accuracy != null && (
+                  <>
+                    <dt>Validation accuracy</dt>
+                    <dd>
+                      {modelInfo.validation_accuracy}%
+                      {modelInfo.validation_samples ? ` on ${modelInfo.validation_samples} validation images` : ""}
+                    </dd>
+                  </>
+                )}
+              </dl>
+            )}
           </section>
 
-          <section style={styles.panel}>
-            <p style={styles.sectionLabel}>Analysis Results</p>
-            <div style={styles.resultBox}>
-              {isLoading ? (
-                <div style={styles.loaderWrap}>
-                  <div className="spin" style={styles.spinner} />
-                  <p style={styles.loaderText}>{loadingText}</p>
-                </div>
-              ) : mode === "single" ? (
-                result ? (
-                  <div className="result-enter" style={styles.resultContent}>
-                    <p style={{ ...styles.prediction, color: headlineColor }}>{result.prediction?.toUpperCase()}</p>
-                    <p style={styles.confidenceLabel}>CONFIDENCE SCORE</p>
-                    <p style={styles.confidenceValue}>{displayConfidence.toFixed(2)}%</p>
-                    <div style={styles.barGroup}>
-                      <Bar label="Damaged Probability" value={result.damaged_prob} color={COLOR_DAMAGED} />
-                      <Bar label="Undamaged Probability" value={result.undamaged_prob} color={COLOR_UNDAMAGED} />
-                    </div>
-                    <button type="button" style={styles.gradcamButton} onClick={toggleGradcam}>
-                      {showGradcam ? "HIDE GRAD-CAM" : "SHOW GRAD-CAM"}
-                    </button>
-
-                    {showGradcam && (
-                      <div style={styles.gradcamWrap}>
-                        {gradcamLoading ? (
-                          <div style={styles.gradcamLoading}>
-                            <div className="spin" style={{ ...styles.spinner, width: 30, height: 30 }} />
-                            <p style={styles.loaderText}>COMPUTING GRAD-CAM...</p>
-                          </div>
-                        ) : gradcamData ? (
-                          <>
-                            <div style={styles.gradcamGrid}>
-                              <div style={styles.gradcamCard}>
-                                <p style={styles.gradcamCardLabel}>ORIGINAL IMAGE</p>
-                                <img
-                                  src={gradcamData.original_image}
-                                  alt="Original"
-                                  style={styles.gradcamImage}
-                                />
-                              </div>
-                              <div style={styles.gradcamCard}>
-                                <p style={styles.gradcamCardLabel}>GRAD-CAM HEATMAP</p>
-                                <img
-                                  src={gradcamData.gradcam_image}
-                                  alt="GradCAM"
-                                  style={styles.gradcamImage}
-                                />
-                              </div>
-                            </div>
-                            <p style={styles.gradcamCaption}>
-                              CNN ATTENTION MAP - RED ZONES = HIGH ACTIVATION
-                            </p>
-                          </>
-                        ) : null}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <Placeholder />
-                )
-              ) : batchResults.length ? (
-                <div style={styles.batchResultsWrap}>
-                  {batchSummary && (
-                    <div style={styles.summaryBanner}>
-                      <span>TOTAL: {batchSummary.total}</span>
-                      <span style={{ color: COLOR_DAMAGED }}>DAMAGED: {batchSummary.damaged}</span>
-                      <span style={{ color: COLOR_UNDAMAGED }}>UNDAMAGED: {batchSummary.undamaged}</span>
-                    </div>
-                  )}
-                  <div style={styles.tableWrap}>
-                    <table style={styles.table}>
-                      <thead>
-                        <tr>
-                          <th style={styles.th}>IMAGE</th>
-                          <th style={styles.th}>FILENAME</th>
-                          <th style={styles.th}>PREDICTION</th>
-                          <th style={styles.th}>CONF.</th>
-                          <th style={styles.th}>DAMAGED %</th>
-                          <th style={styles.th}>UNDAMAGED %</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {batchResults.map((item, idx) => {
-                          const rowDamaged = item.prediction?.toLowerCase().startsWith("damaged");
-                          return (
-                            <tr
-                              key={`${item.filename}-${idx}`}
-                              style={{
-                                background: rowDamaged ? "rgba(255,76,31,0.08)" : "rgba(76,175,118,0.08)",
-                              }}
-                            >
-                              <td style={styles.td}>
-                                <img src={item.image_data} alt={item.filename} style={styles.tableThumb} />
-                              </td>
-                              <td style={styles.td}>{item.filename}</td>
-                              <td
-                                style={{
-                                  ...styles.td,
-                                  color: rowDamaged ? COLOR_DAMAGED : COLOR_UNDAMAGED,
-                                  fontWeight: 500,
-                                }}
-                              >
-                                {item.prediction}
-                              </td>
-                              <td style={styles.td}>{Number(item.confidence).toFixed(2)}%</td>
-                              <td style={styles.td}>{Number(item.damaged_prob).toFixed(2)}%</td>
-                              <td style={styles.td}>{Number(item.undamaged_prob).toFixed(2)}%</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+          {/* ---------- results ---------- */}
+          <section className="col" aria-labelledby="results-heading" aria-live="polite" aria-busy={isLoading}>
+            <h2 id="results-heading">Analysis results</h2>
+            {isLoading ? (
+              <LoadingPlate
+                text={
+                  mode === "batch"
+                    ? `Analysing ${batchFiles.length} image${batchFiles.length === 1 ? "" : "s"}…`
+                    : "Running model inference…"
+                }
+              />
+            ) : mode === "single" ? (
+              result ? (
+                <SingleResult
+                  result={result}
+                  showGradcam={showGradcam}
+                  gradcamLoading={gradcamLoading}
+                  gradcamData={gradcamData}
+                  toggleGradcam={toggleGradcam}
+                />
               ) : (
-                <Placeholder />
-              )}
-            </div>
+                <Placeholder offline={backend.state === "offline"} />
+              )
+            ) : batchSummary ? (
+              <BatchResult
+                summary={batchSummary}
+                results={batchResults}
+                skipped={batchSkipped}
+                explainRow={explainRow}
+                onExplain={toggleExplainRow}
+                onDownload={downloadCsv}
+              />
+            ) : (
+              <Placeholder offline={backend.state === "offline"} />
+            )}
           </section>
         </div>
+      </main>
+
+      <footer className="foot">
+        <div className="wrap">
+          A decision aid, not a structural survey: have a qualified engineer inspect any building before it is
+          re-entered.
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+function UploadHint({ text }) {
+  return (
+    <div className="well__hint">
+      <strong>{text}</strong>
+      <span>or click to browse your files</span>
+      <small>JPG, PNG, BMP, WEBP or TIFF</small>
+    </div>
+  );
+}
+
+function Placeholder({ offline }) {
+  return (
+    <div className="empty">
+      <h3>No analysis yet</h3>
+      <p>
+        {offline
+          ? "Start the backend, then upload images and run inference to view results."
+          : "Upload images and run inference to view results."}
+      </p>
+    </div>
+  );
+}
+
+function LoadingPlate({ text }) {
+  return (
+    <div className="plate">
+      <div className="skeleton" aria-hidden="true">
+        <div className="skeleton__block skeleton__block--head pulse" />
+        <div className="skeleton__block skeleton__block--figure pulse" />
+        <div className="skeleton__block pulse" />
+        <div className="skeleton__block pulse" />
       </div>
+      <p className="caption">{text}</p>
     </div>
   );
 }
 
-function UploadHint({ text, subText }) {
+function SingleResult({ result, showGradcam, gradcamLoading, gradcamData, toggleGradcam }) {
+  const damaged = isDamagedLabel(result.prediction);
   return (
-    <div style={styles.uploadTextWrap}>
-      <p style={styles.uploadMain}>{text}</p>
-      <p style={styles.uploadSub}>{subText}</p>
-      <p style={styles.uploadHint}>Accepted: image/*</p>
-    </div>
+    <article className="plate verdict" data-verdict={damaged ? "damaged" : "undamaged"}>
+      <div className="verdict__band" aria-hidden="true" />
+      <div className="verdict__body">
+        <p className="label">Prediction</p>
+        <p className="verdict__class">{result.prediction}</p>
+        <p className="verdict__figure">
+          <strong>{pct(result.confidence)}</strong>
+          <span className="label">confidence</span>
+        </p>
+
+        <dl className="bars">
+          <Bar label="Damaged probability" value={result.damaged_prob} kind="damaged" />
+          <Bar label="Undamaged probability" value={result.undamaged_prob} kind="undamaged" />
+        </dl>
+
+        {result.inference_ms != null && <p className="caption">Inference took {result.inference_ms} ms.</p>}
+
+        <div>
+          <button
+            type="button"
+            className="btn btn--secondary"
+            onClick={toggleGradcam}
+            aria-expanded={showGradcam}
+            aria-controls="gradcam-panel"
+            aria-busy={gradcamLoading || undefined}
+          >
+            {showGradcam ? "Hide Grad-CAM" : "Show Grad-CAM"}
+          </button>
+        </div>
+
+        {showGradcam && (
+          <div className="explain" id="gradcam-panel">
+            {gradcamLoading ? (
+              <p className="caption">Computing Grad-CAM…</p>
+            ) : gradcamData ? (
+              <GradcamPair data={gradcamData} />
+            ) : null}
+          </div>
+        )}
+      </div>
+    </article>
   );
 }
 
-function Placeholder() {
+function GradcamPair({ data }) {
   return (
-    <div style={styles.placeholderWrap}>
-      <p style={styles.placeholderTitle}>NO ANALYSIS YET</p>
-      <p style={styles.placeholderText}>Upload images and run inference to view results.</p>
-    </div>
+    <>
+      <div className="cam">
+        <figure>
+          <img src={data.original_image} alt="The photo as the model sees it, 224 by 224 pixels" width="224" height="224" />
+          <figcaption>Original image</figcaption>
+        </figure>
+        <figure>
+          <img src={data.gradcam_image} alt="Grad-CAM heatmap laid over the photo" width="224" height="224" />
+          <figcaption>Grad-CAM heatmap</figcaption>
+        </figure>
+      </div>
+      <p className="caption">Red zones are where the network looked hardest for this prediction; blue zones mattered least.</p>
+    </>
   );
 }
 
-function Bar({ label, value, color }) {
+function Bar({ label, value, kind }) {
   const safeValue = Math.min(100, Math.max(0, Number(value || 0)));
   return (
-    <div style={styles.barRow}>
-      <div style={styles.barHeader}>
-        <span>{label.toUpperCase()}</span>
-        <span>{safeValue.toFixed(2)}%</span>
+    <div>
+      <div className="bar__head">
+        <dt>{label}</dt>
+        <dd>{safeValue.toFixed(2)}%</dd>
       </div>
-      <div style={styles.barTrack}>
-        <div
-          style={{
-            ...styles.barFill,
-            width: `${safeValue}%`,
-            background: color,
-            boxShadow: `0 0 16px ${color}55`,
-          }}
-        />
+      <div
+        className="bar__track"
+        role="meter"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Number(safeValue.toFixed(2))}
+      >
+        <div className="bar__fill" data-kind={kind} style={{ transform: `scaleX(${safeValue / 100})` }} />
       </div>
     </div>
   );
 }
 
-const spinnerCss = `
-  .spin {
-    animation: spin 1s linear infinite;
-  }
-  .result-enter {
-    animation: resultEnter 0.4s ease-out;
-  }
-  @keyframes spin {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
-  }
-  @keyframes resultEnter {
-    0% { opacity: 0; transform: translateY(8px); }
-    100% { opacity: 1; transform: translateY(0); }
-  }
-`;
+function BatchResult({ summary, results, skipped, explainRow, onExplain, onDownload }) {
+  return (
+    <>
+      <dl className="stats">
+        <div>
+          <dt>Analysed</dt>
+          <dd>{summary.total}</dd>
+        </div>
+        <div data-kind="damaged">
+          <dt>Damaged</dt>
+          <dd>{summary.damaged}</dd>
+        </div>
+        <div>
+          <dt>Undamaged</dt>
+          <dd>{summary.undamaged}</dd>
+        </div>
+        <div>
+          <dt>Skipped</dt>
+          <dd>{summary.skipped ?? skipped.length}</dd>
+        </div>
+      </dl>
 
-const styles = {
-  page: {
-    minHeight: "100vh",
-    background: "#0a0a0f",
-    color: "#f6f7fb",
-    fontFamily: "'DM Mono', monospace",
-    position: "relative",
-    overflow: "hidden",
-  },
-  gridOverlay: {
-    position: "absolute",
-    inset: 0,
-    backgroundImage:
-      "linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px)",
-    backgroundSize: "36px 36px",
-    pointerEvents: "none",
-  },
-  container: {
-    position: "relative",
-    zIndex: 1,
-    maxWidth: "1240px",
-    margin: "0 auto",
-    padding: "28px 20px 32px",
-  },
-  header: {
-    border: `1px solid ${PANEL_BORDER}`,
-    background: "rgba(20,22,31,0.8)",
-    padding: "18px 20px",
-    borderRadius: "4px",
-    marginBottom: "16px",
-  },
-  kicker: { margin: 0, fontSize: "12px", letterSpacing: "0.2em", color: "#9aa4bf" },
-  title: {
-    margin: "10px 0 4px",
-    fontSize: "clamp(24px, 3vw, 36px)",
-    letterSpacing: "0.04em",
-    textTransform: "uppercase",
-    lineHeight: 1.2,
-  },
-  subtitle: { margin: 0, fontSize: "13px", color: "#c2c9dd", letterSpacing: "0.08em", textTransform: "uppercase" },
-  modeToggle: { marginTop: "14px", display: "inline-flex", border: "1px solid #3a4359", borderRadius: "4px", overflow: "hidden" },
-  modeButton: {
-    border: 0,
-    background: "#171b27",
-    color: "#9ba7c9",
-    fontFamily: "inherit",
-    letterSpacing: "0.08em",
-    fontSize: "12px",
-    padding: "10px 14px",
-    cursor: "pointer",
-    textTransform: "uppercase",
-  },
-  modeActive: { background: "#262d40", color: "#ffffff" },
-  layout: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(360px, 1fr))", gap: "16px" },
-  panel: {
-    border: `1px solid ${PANEL_BORDER}`,
-    background: PANEL_BG,
-    borderRadius: "4px",
-    padding: "16px",
-    minHeight: "620px",
-    display: "flex",
-    flexDirection: "column",
-  },
-  sectionLabel: { margin: "0 0 12px", textTransform: "uppercase", letterSpacing: "0.2em", fontSize: "12px", color: "#93a0c3" },
-  uploadZone: {
-    position: "relative",
-    border: "1px dashed #3c445c",
-    borderRadius: "4px",
-    background: "rgba(8,10,16,0.9)",
-    minHeight: "360px",
-    cursor: "pointer",
-    transition: "all 0.25s ease",
-    overflow: "hidden",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  uploadZoneDragging: { borderColor: "#6e7eb0", background: "rgba(18,22,36,0.95)" },
-  corner: { position: "absolute", width: "20px", height: "20px", borderColor: "#6b7596", borderStyle: "solid", opacity: 0.9 },
-  cornerTopLeft: { top: "8px", left: "8px", borderWidth: "2px 0 0 2px" },
-  cornerTopRight: { top: "8px", right: "8px", borderWidth: "2px 2px 0 0" },
-  cornerBottomLeft: { bottom: "8px", left: "8px", borderWidth: "0 0 2px 2px" },
-  cornerBottomRight: { bottom: "8px", right: "8px", borderWidth: "0 2px 2px 0" },
-  uploadTextWrap: { textAlign: "center", padding: "12px" },
-  uploadMain: { margin: 0, fontSize: "18px", letterSpacing: "0.08em", textTransform: "uppercase" },
-  uploadSub: { margin: "10px 0 0", color: "#c2c9dd", fontSize: "14px" },
-  uploadHint: { margin: "8px 0 0", color: "#8f9ab8", fontSize: "12px", letterSpacing: "0.08em", textTransform: "uppercase" },
-  previewImage: { width: "100%", height: "100%", objectFit: "cover" },
-  batchThumbGrid: { width: "100%", display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: "10px", padding: "10px", maxHeight: "360px", overflowY: "auto" },
-  batchThumbCard: { border: "1px solid #353d53", borderRadius: "4px", overflow: "hidden", background: "#0f1320" },
-  batchThumbImage: { width: "100%", height: "90px", objectFit: "cover", display: "block" },
-  batchThumbName: { margin: 0, padding: "6px", fontSize: "10px", color: "#b8c3e4", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
-  hiddenInput: { display: "none" },
-  buttonRow: { marginTop: "14px", display: "flex", gap: "10px" },
-  button: {
-    flex: 1,
-    height: "42px",
-    borderRadius: "4px",
-    border: "1px solid transparent",
-    fontFamily: "inherit",
-    fontSize: "13px",
-    letterSpacing: "0.08em",
-    textTransform: "uppercase",
-    cursor: "pointer",
-  },
-  buttonPrimary: { background: COLOR_DAMAGED, color: "#fff", borderColor: COLOR_DAMAGED },
-  buttonDisabled: { background: "#2b2f3f", color: "#7f879f", borderColor: "#3d4357", cursor: "not-allowed" },
-  buttonSecondary: {
-    width: "120px",
-    borderRadius: "4px",
-    border: "1px solid #4a526b",
-    background: "transparent",
-    color: "#dbe1f3",
-    fontFamily: "inherit",
-    fontSize: "13px",
-    letterSpacing: "0.08em",
-    textTransform: "uppercase",
-    cursor: "pointer",
-  },
-  fileName: { margin: "10px 0 0", fontSize: "12px", color: "#aeb8d5", textTransform: "uppercase", letterSpacing: "0.06em" },
-  health: { margin: "8px 0 0", color: "#96ddb4", fontSize: "12px", letterSpacing: "0.06em" },
-  error: { margin: "8px 0 0", color: "#ff8a73", fontSize: "12px", letterSpacing: "0.04em" },
-  resultBox: { flex: 1, border: "1px solid #2f3548", borderRadius: "4px", background: "rgba(9,10,15,0.9)", padding: "16px", display: "flex" },
-  loaderWrap: { margin: "auto", textAlign: "center" },
-  spinner: { width: "44px", height: "44px", border: "3px solid #2d3347", borderTop: `3px solid ${COLOR_DAMAGED}`, borderRadius: "50%", margin: "0 auto 12px" },
-  loaderText: { margin: 0, fontSize: "12px", letterSpacing: "0.12em", textTransform: "uppercase", color: "#cad1e8" },
-  placeholderWrap: { margin: "auto", textAlign: "center", maxWidth: "320px" },
-  placeholderTitle: { margin: 0, textTransform: "uppercase", letterSpacing: "0.12em", color: "#bac2dc" },
-  placeholderText: { margin: "10px 0 0", color: "#909aba", fontSize: "14px", lineHeight: 1.5 },
-  resultContent: { width: "100%", display: "flex", flexDirection: "column" },
-  prediction: { margin: 0, fontSize: "24px", textTransform: "uppercase", letterSpacing: "0.08em" },
-  confidenceLabel: { margin: "12px 0 0", fontSize: "12px", letterSpacing: "0.16em", color: "#9ca7c9", textTransform: "uppercase" },
-  confidenceValue: { margin: "6px 0 0", fontSize: "44px", fontWeight: 500, lineHeight: 1 },
-  barGroup: { marginTop: "20px", display: "flex", flexDirection: "column", gap: "16px" },
-  barRow: { display: "flex", flexDirection: "column", gap: "6px" },
-  barHeader: { display: "flex", justifyContent: "space-between", fontSize: "12px", letterSpacing: "0.08em", color: "#b4bede" },
-  barTrack: { width: "100%", height: "12px", borderRadius: "4px", border: "1px solid #2d3448", background: "#121723", overflow: "hidden" },
-  barFill: { height: "100%", borderRadius: "2px", transition: "width 0.9s ease" },
-  gradcamButton: {
-    marginTop: "18px",
-    border: `1px solid ${COLOR_GRADCAM}`,
-    background: "transparent",
-    color: COLOR_GRADCAM,
-    borderRadius: "4px",
-    padding: "10px 12px",
-    fontFamily: "inherit",
-    letterSpacing: "0.08em",
-    fontSize: "12px",
-    textTransform: "uppercase",
-    cursor: "pointer",
-    alignSelf: "flex-start",
-  },
-  gradcamWrap: { marginTop: "12px", borderTop: "1px solid #2c3244", paddingTop: "12px" },
-  gradcamLoading: { textAlign: "center", padding: "12px 0" },
-  gradcamGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "10px" },
-  gradcamCard: { border: "1px solid #363f57", borderRadius: "4px", background: "#0f1320", padding: "8px" },
-  gradcamCardLabel: { margin: "0 0 8px", color: "#b8c3e4", fontSize: "11px", letterSpacing: "0.08em", textTransform: "uppercase" },
-  gradcamImage: { width: "100%", borderRadius: "2px", display: "block" },
-  gradcamCaption: { margin: "10px 0 0", color: COLOR_GRADCAM, fontSize: "12px", letterSpacing: "0.05em", textTransform: "uppercase" },
-  batchResultsWrap: { width: "100%", display: "flex", flexDirection: "column", gap: "10px" },
-  summaryBanner: {
-    border: "1px solid #3a4258",
-    borderRadius: "4px",
-    background: "#0f1320",
-    padding: "10px",
-    display: "flex",
-    gap: "16px",
-    fontSize: "12px",
-    letterSpacing: "0.06em",
-    textTransform: "uppercase",
-  },
-  tableWrap: { overflowX: "auto", border: "1px solid #333a50", borderRadius: "4px" },
-  table: { width: "100%", borderCollapse: "collapse", minWidth: "760px" },
-  th: { textAlign: "left", fontSize: "11px", color: "#9ba8cd", background: "#121827", padding: "10px", borderBottom: "1px solid #333a50", letterSpacing: "0.08em" },
-  td: { padding: "10px", borderBottom: "1px solid #2e3448", fontSize: "12px", color: "#d8def2" },
-  tableThumb: { width: "58px", height: "42px", objectFit: "cover", borderRadius: "2px", border: "1px solid #3b445e" },
-};
+      {results.length > 0 && (
+        <>
+          <div className="table-head">
+            <p className="caption">
+              {summary.inference_ms != null ? `Finished in ${summary.inference_ms} ms.` : ""} Damaged rows carry the amber edge.
+            </p>
+            <button type="button" className="link-btn" onClick={onDownload}>
+              Download CSV
+            </button>
+          </div>
+          <div className="table-wrap">
+            <table className="results">
+              <thead>
+                <tr>
+                  <th scope="col">Image</th>
+                  <th scope="col">Filename</th>
+                  <th scope="col">Prediction</th>
+                  <th scope="col" className="num">Confidence</th>
+                  <th scope="col" className="num">Damaged</th>
+                  <th scope="col" className="num">Undamaged</th>
+                  <th scope="col">
+                    <span className="visually-hidden">Explain</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {results.map((item, idx) => {
+                  const damaged = isDamagedLabel(item.prediction);
+                  const open = explainRow?.index === idx;
+                  return (
+                    <React.Fragment key={`${item.filename}-${idx}`}>
+                      <tr data-verdict={damaged ? "damaged" : "undamaged"}>
+                        <td>
+                          <img src={item.image_data} alt="" className="thumb" width="64" height="48" />
+                        </td>
+                        <td className="name" title={item.filename}>{item.filename}</td>
+                        <td className="verdict-cell" data-label="Prediction">
+                          {item.prediction}
+                        </td>
+                        <td className="num" data-label="Confidence">
+                          {pct(item.confidence)}
+                        </td>
+                        <td className="num" data-label="Damaged">
+                          {pct(item.damaged_prob)}
+                        </td>
+                        <td className="num" data-label="Undamaged">
+                          {pct(item.undamaged_prob)}
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => onExplain(idx)}
+                            aria-expanded={open}
+                            aria-label={`${open ? "Hide" : "Show"} Grad-CAM for ${item.filename}`}
+                          >
+                            {open ? "Hide" : "Explain"}
+                          </button>
+                        </td>
+                      </tr>
+                      {open && (
+                        <tr className="expand">
+                          <td colSpan={7}>
+                            {explainRow.loading ? (
+                              <p className="caption">Computing Grad-CAM…</p>
+                            ) : explainRow.error ? (
+                              <p className="alert" role="alert">
+                                Grad-CAM failed: {explainRow.error}
+                              </p>
+                            ) : explainRow.data ? (
+                              <GradcamPair data={explainRow.data} />
+                            ) : null}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+
+      {skipped.length > 0 && (
+        <div className="col">
+          <h3>Skipped files</h3>
+          <ul className="skipped">
+            {skipped.map((item, idx) => (
+              <li key={`${item.filename}-${idx}`}>
+                <b>{item.filename}</b>: {item.error}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </>
+  );
+}
