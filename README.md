@@ -7,7 +7,7 @@ three parts:
 
 - a ResNet-18 image classifier (an 18-layer convolutional neural network,
   pretrained on the ImageNet photo collection) trained in the notebooks under
-  `Dataset/`
+  `notebooks/`
 - a Flask API (`app.py`) that runs the classifier and draws Grad-CAM heatmaps
 - a React web app (`frontend/`) for uploading one photo or a batch
 
@@ -24,8 +24,10 @@ You need Python 3.9 or newer and Node.js 18 or newer with npm. Run every
 command from the project root (the folder that holds `app.py` and
 `requirements.txt`) unless a step says `cd frontend`.
 
-The trained weights, `Dataset/earthquake_resnet18_best.pth`, are in the
-repository, so you do not have to train anything first.
+The trained weights, `models/earthquake_resnet18_best.pth`, are in the
+repository, so you do not have to train anything first. The dataset images
+are not; you only need them to re-run the notebooks (see
+[data/README.md](./data/README.md)).
 
 ### 1. Install and start the backend
 
@@ -137,7 +139,7 @@ Expect `15 passed`. See [System Verification](#system-verification).
     |-- /health, /model-info, /predict, /predict_batch, /gradcam
     |   (each route also answers under /api, for example /api/predict)
     v
- ResNet-18 weights: Dataset/earthquake_resnet18_best.pth
+ ResNet-18 weights: models/earthquake_resnet18_best.pth
 ```
 
 - **Backend.** `app.py` loads the weights once, when the module is imported. It
@@ -303,7 +305,7 @@ All are optional. They are read once, when `app.py` is imported.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `QUAKESIGHT_MODEL_PATH` | `Dataset/earthquake_resnet18_best.pth` next to `app.py` | Path to the `.pth` weights. A relative value is resolved against the current directory. |
+| `QUAKESIGHT_MODEL_PATH` | `models/earthquake_resnet18_best.pth` next to `app.py` | Path to the `.pth` weights. A relative value is resolved against the current directory. |
 | `QUAKESIGHT_HOST` | `127.0.0.1` | Bind host, used only by `python app.py` |
 | `QUAKESIGHT_PORT` | `5000` | Bind port, used only by `python app.py` |
 | `QUAKESIGHT_DEBUG` | unset | Set to `1` to turn on Flask debug mode. Its reloader imports `app.py` twice, so the weights load twice. |
@@ -323,8 +325,8 @@ The Vite proxy target is hard-coded to port 5000. If you change
 ## The Model
 
 The facts below come from the saved outputs of
-`Dataset/3_Model_Training.ipynb`. Training details and the full
-classification report are in [Dataset/README.md](./Dataset/README.md).
+`notebooks/3_Model_Training.ipynb`. Training details and the full
+classification report are in [notebooks/README.md](./notebooks/README.md).
 
 - **Network.** ResNet-18 with ImageNet weights. The pretrained layers (the
   "backbone") are frozen: they get no gradient updates. Only a new two-output
@@ -339,38 +341,42 @@ classification report are in [Dataset/README.md](./Dataset/README.md).
 
 The saved training log probably comes from a second run of the training cell
 on an already-trained layer, not a single run from scratch (see
-[Dataset/README.md](./Dataset/README.md#3-3_model_trainingipynb)).
+[notebooks/README.md](./notebooks/README.md#3-3_model_trainingipynb)).
 
 ## Notebook Pipeline
 
-The notebooks live in `Dataset/` and use paths relative to that folder. Run
-them in order:
+The notebooks live in `notebooks/` and use paths relative to that folder. They
+read images from `data/`, so first download the dataset as described in
+[data/README.md](./data/README.md). Then run them in order:
 
 1. `1_EDA_and_Visualization.ipynb`: counts the images per class and plots the
    class balance and six sample photos.
-2. `2_Train_Test_Split.ipynb`: copies the images into `dataset_split/train`
-   and `dataset_split/val`, 80/20 per class. Despite its name, it makes no
+2. `2_Train_Test_Split.ipynb`: copies the images into `data/dataset_split/train`
+   and `data/dataset_split/val`, 80/20 per class. Despite its name, it makes no
    test set.
 3. `3_Model_Training.ipynb`: trains the model, saves
-   `earthquake_resnet18_best.pth`, and prints the metrics.
+   `models/earthquake_resnet18_best.pth`, and prints the metrics.
 4. `4_Test_Saved_Model.ipynb`: loads the saved weights and classifies one
-   sample image, `Dataset/test1.png`.
+   sample image, `notebooks/assets/test1.png`.
 5. `5_Hyperparameter_Tuning.ipynb`: compares three learning-rate and
-   batch-size settings and saves two comparison charts.
+   batch-size settings and saves two comparison charts to `notebooks/assets/`.
 
 `requirements.txt` covers only the API and the tests. To run the notebooks,
 with the same virtual environment active:
 
 ```bash
 pip install pandas matplotlib seaborn scikit-learn tqdm jupyter
-cd Dataset
+cd notebooks
 jupyter notebook
 ```
 
 ## Subdirectories & System Boundaries
 
-- `Dataset/`: [Dataset/README.md](./Dataset/README.md). Images, the five
-  notebooks, the trained weights, and the tuning charts.
+- `models/`: the trained weights that `app.py` loads.
+- `notebooks/`: [notebooks/README.md](./notebooks/README.md). The five
+  notebooks, the sample image, and the tuning charts.
+- `data/`: [data/README.md](./data/README.md). Where to put the dataset
+  images. Only the README is tracked.
 - `frontend/`: [frontend/README.md](./frontend/README.md). The React and Vite
   web app. It talks to the API only through `/api/...` URLs.
 - `tests/`: `tests/test_api.py`. API tests that run against the real model.
@@ -378,26 +384,28 @@ jupyter notebook
 ## Project Layout
 
 ```text
-ANN-Project/
+Quakesight/
 |-- README.md
 |-- app.py                     Flask API, Grad-CAM, and built-frontend hosting
 |-- requirements.txt           Backend and test dependencies
 |-- pytest.ini                 Points pytest at tests/ and puts the root on sys.path
-|-- tests/
-|   `-- test_api.py            15 API tests
-|-- Dataset/
+|-- models/
+|   `-- earthquake_resnet18_best.pth      Trained weights loaded by app.py
+|-- notebooks/
 |   |-- README.md
 |   |-- 1_EDA_and_Visualization.ipynb
 |   |-- 2_Train_Test_Split.ipynb
 |   |-- 3_Model_Training.ipynb
 |   |-- 4_Test_Saved_Model.ipynb
 |   |-- 5_Hyperparameter_Tuning.ipynb
-|   |-- earthquake_resnet18_best.pth      Trained weights loaded by app.py
-|   |-- hyperparameter_comparison_bar.png
-|   |-- hyperparameter_comparison_curves.png
-|   |-- test1.png                         Sample image used by notebook 4
-|   |-- Earthquake/            Source images, one folder per class
-|   `-- dataset_split/         train/ and val/ copies made by notebook 2
+|   `-- assets/
+|       |-- test1.png                     Sample image used by notebook 4
+|       |-- hyperparameter_comparison_bar.png
+|       `-- hyperparameter_comparison_curves.png
+|-- data/
+|   `-- README.md              How to get the dataset (images are not tracked)
+|-- tests/
+|   `-- test_api.py            15 API tests
 `-- frontend/
     |-- README.md
     |-- index.html
@@ -437,7 +445,7 @@ ANN-Project/
 - The API writes nothing to disk. Uploaded images are processed in memory and
   never stored.
 - The API logs to standard error with Python `logging` at INFO level.
-- Running `3_Model_Training.ipynb` overwrites `Dataset/earthquake_resnet18_best.pth`.
+- Running `3_Model_Training.ipynb` overwrites `models/earthquake_resnet18_best.pth`.
   It does not update `VALIDATION_METRICS` in `app.py`, so update that constant
   by hand after retraining.
 
@@ -451,7 +459,7 @@ python -m pytest -q
 
 This runs 15 tests in `tests/test_api.py` (14 test functions; `test_health`
 runs once at `/health` and once at `/api/health`). Importing `app.py` loads the
-real weights, so `Dataset/earthquake_resnet18_best.pth` must exist. The tests
+real weights, so `models/earthquake_resnet18_best.pth` must exist. The tests
 check:
 
 - both URL prefixes and the response fields

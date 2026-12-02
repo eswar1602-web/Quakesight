@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Dataset images are not tracked; see data/README.md
+data/*
+!data/README.md
+*.zip
+
+# Hallmark design-run screenshots and records
+frontend/.hallmark/
